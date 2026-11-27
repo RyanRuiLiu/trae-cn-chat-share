@@ -1,0 +1,227 @@
+"""整库解密、加密、归属改写与只读快照。"""
+import contextlib
+import os
+import shutil
+import sqlite3
+import tempfile
+
+from . import wal
+from .constants import UPDATE_TABLES
+from .crypto import (
+    HMAC_SZ,
+    PAGE_SZ,
+    SALT_SZ,
+    SQLITE_HDR,
+    decrypt_page,
+    derive_mac_key,
+    encrypt_page,
+    page_hmac,
+    read_page1,
+)
+
+
+def decrypt_database(src, dst, key):
+    """逐页校验 HMAC 后解密，返回 (salt, mac_key, 页数)。"""
+    size = os.path.getsize(src)
+    if size % PAGE_SZ:
+        raise RuntimeError(f"数据库文件长度不是页大小的整数倍: {size}")
+    total = size // PAGE_SZ
+    page1 = read_page1(src)
+    salt = page1[:SALT_SZ]
+    mac_key = derive_mac_key(key, salt)
+    if page_hmac(mac_key, page1, 1) != page1[PAGE_SZ - HMAC_SZ:]:
+        raise RuntimeError("数据库密钥校验失败，请重新获取密钥")
+    with open(src, "rb") as fin, open(dst, "wb") as fout:
+        for pgno in range(1, total + 1):
+            page = fin.read(PAGE_SZ)
+            digest = page_hmac(mac_key, page, pgno)
+            if digest != page[PAGE_SZ - HMAC_SZ:]:
+                raise RuntimeError(
+                    f"第 {pgno} 页 HMAC 校验失败，数据库可能已损坏"
+                )
+            fout.write(decrypt_page(key, page, pgno))
+    return salt, mac_key, total
+
+
+def encrypt_database(plain_src, dst, key, salt):
+    mac_key = derive_mac_key(key, salt)
+    size = os.path.getsize(plain_src)
+    if size % PAGE_SZ:
+        raise RuntimeError(f"待加密数据库长度异常: {size}")
+    with open(plain_src, "rb") as fin, open(dst, "wb") as fout:
+        for pgno in range(1, size // PAGE_SZ + 1):
+            plain = fin.read(PAGE_SZ)
+            if len(plain) != PAGE_SZ:
+                raise RuntimeError(f"读取第 {pgno} 页失败")
+            if pgno == 1 and plain[:SALT_SZ] != SQLITE_HDR:
+                raise RuntimeError("解密数据库第 1 页头部无效")
+            fout.write(encrypt_page(key, mac_key, salt, plain, pgno))
+        fout.flush()
+        os.fsync(fout.fileno())
+    if os.path.getsize(dst) != size:
+        raise RuntimeError("加密结果长度与原数据库不一致")
+
+
+def verify_encrypted(path, key, salt):
+    size = os.path.getsize(path)
+    if size % PAGE_SZ:
+        raise RuntimeError(f"加密文件长度异常: {size}")
+    mac_key = derive_mac_key(key, salt)
+    with open(path, "rb") as f:
+        for pgno in range(1, size // PAGE_SZ + 1):
+            page = f.read(PAGE_SZ)
+            if pgno == 1 and page[:SALT_SZ] != salt:
+                raise RuntimeError("加密文件盐值与数据库不一致")
+            digest = page_hmac(mac_key, page, pgno)
+            if digest != page[PAGE_SZ - HMAC_SZ:]:
+                raise RuntimeError(
+                    f"加密文件第 {pgno} 页 HMAC 校验失败"
+                )
+
+
+def check_database(conn):
+    rows = conn.execute("PRAGMA integrity_check").fetchall()
+    if rows != [("ok",)]:
+        raise RuntimeError(f"数据库完整性检查失败: {rows[:3]}")
+    page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+    if page_size != PAGE_SZ:
+        raise RuntimeError(f"页大小不匹配: {page_size}")
+
+
+def ownership_report(conn):
+    report = {}
+    for table in UPDATE_TABLES:
+        rows = conn.execute(
+            f'SELECT user_id, COUNT(*) FROM "{table}" '
+            "GROUP BY user_id ORDER BY COUNT(*) DESC"
+        ).fetchall()
+        report[table] = rows
+    return report
+
+
+def check_conflicts(conn):
+    """检查统一归属后是否违反唯一索引。"""
+    conflicts = []
+    duplicate_projects = conn.execute(
+        "SELECT biz_project_id, COUNT(*) FROM project "
+        "GROUP BY biz_project_id HAVING COUNT(*) > 1"
+    ).fetchall()
+    if duplicate_projects:
+        conflicts.append(
+            "project 唯一索引冲突 (biz_project_id): "
+            f"{duplicate_projects[:3]}"
+        )
+    duplicate_artifacts = conn.execute(
+        "SELECT source_project_id, entry_key, COUNT(*) "
+        "FROM local_artifact "
+        "GROUP BY source_project_id, entry_key "
+        "HAVING COUNT(*) > 1"
+    ).fetchall()
+    if duplicate_artifacts:
+        conflicts.append(
+            "local_artifact 唯一索引冲突 "
+            "(source_project_id, entry_key): "
+            f"{duplicate_artifacts[:3]}"
+        )
+    if conflicts:
+        raise RuntimeError(
+            "改写归属会违反唯一索引，已中止：\n" + "\n".join(conflicts)
+        )
+
+
+def rewrite_ownership(conn, target_uid):
+    check_database(conn)
+    before = ownership_report(conn)
+    check_conflicts(conn)
+    changed = {}
+    with conn:
+        for table in UPDATE_TABLES:
+            cursor = conn.execute(
+                f'UPDATE "{table}" SET user_id = ? '
+                "WHERE user_id IS NOT ?",
+                (target_uid, target_uid),
+            )
+            changed[table] = cursor.rowcount
+    conn.execute("PRAGMA journal_mode=DELETE")
+    check_database(conn)
+    after = ownership_report(conn)
+    return before, after, changed
+
+
+def account_rows(conn, current_uid=""):
+    rows = conn.execute(
+        "SELECT p.user_id, COUNT(DISTINCT s.session_id) "
+        "FROM project p "
+        "LEFT JOIN chat_session s "
+        "ON s.project_id = p.project_id "
+        "AND COALESCE(s.deleted_at, 0) = 0 "
+        "GROUP BY p.user_id "
+        "ORDER BY COUNT(DISTINCT s.session_id) DESC, p.user_id"
+    ).fetchall()
+    if current_uid and all(uid != current_uid for uid, _count in rows):
+        rows.insert(0, (current_uid, 0))
+    return rows
+
+
+def session_rows(conn, uid=None):
+    sql = (
+        "SELECT p.user_id, s.session_id, s.session_title, "
+        "s.created_at, s.updated_at "
+        "FROM chat_session s "
+        "JOIN project p ON p.project_id = s.project_id "
+        "WHERE COALESCE(s.deleted_at, 0) = 0"
+    )
+    params = []
+    if uid:
+        sql += " AND p.user_id = ?"
+        params.append(uid)
+    sql += " ORDER BY s.updated_at DESC, s.session_id"
+    return conn.execute(sql, params).fetchall()
+
+
+@contextlib.contextmanager
+def snapshot_database(db_path, key, include_wal=True):
+    """解密主库并在临时目录中合并 WAL，供只读查询或改写使用。"""
+    with tempfile.TemporaryDirectory(
+        prefix="trae_chat_share_"
+    ) as tmp:
+        plain = os.path.join(tmp, "snapshot.db")
+        salt, mac_key, pages = decrypt_database(db_path, plain, key)
+        wal_frames = 0
+        wal_ignored = 0
+        wal_path = db_path + "-wal"
+        has_wal = (
+            include_wal
+            and os.path.exists(wal_path)
+            and os.path.getsize(wal_path) >= 32
+        )
+        if has_wal:
+            frames, last_commit, wal_ignored = wal.verify_wal(
+                salt, mac_key, wal_path
+            )
+            if last_commit >= 0:
+                wal_frames, _size_pages = wal.merge_wal(
+                    plain, frames, last_commit, key
+                )
+        yield plain, {
+            "salt": salt,
+            "pages": pages,
+            "wal_frames": wal_frames,
+            "wal_ignored": wal_ignored,
+        }
+
+
+def backup_database(db_path, prefix):
+    """复制数据库及其旁路文件，返回备份路径列表。"""
+    saved = []
+    for suffix in ("", "-wal", "-shm"):
+        src = db_path + suffix
+        if not os.path.exists(src):
+            continue
+        dst = f"{prefix}{os.path.basename(db_path)}{suffix}"
+        with open(src, "rb") as fin, open(dst, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1024 * 1024)
+        if os.path.getsize(dst) != os.path.getsize(src):
+            raise RuntimeError(f"备份文件长度不一致: {dst}")
+        saved.append(dst)
+    return saved

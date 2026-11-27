@@ -1,0 +1,169 @@
+"""高层操作：概览、会话、导出与归属切换。"""
+import os
+import sqlite3
+from datetime import datetime
+
+from . import database, export, process
+from .constants import DEFAULT_DB, PROJECT_ROOT
+
+
+def account_overview(db_path, key, current_uid=""):
+    """返回 ([(uid, 会话数)], 会话总数, 快照信息)。"""
+    with database.snapshot_database(db_path, key) as (plain, info):
+        conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        try:
+            rows = database.account_rows(conn, current_uid)
+            total = conn.execute(
+                "SELECT COUNT(*) FROM chat_session "
+                "WHERE COALESCE(deleted_at, 0) = 0"
+            ).fetchone()[0]
+        finally:
+            conn.close()
+    return rows, total, info
+
+
+def session_list(db_path, key):
+    with database.snapshot_database(db_path, key) as (plain, _info):
+        conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        try:
+            return database.session_rows(conn)
+        finally:
+            conn.close()
+
+
+def ownership(db_path, key):
+    with database.snapshot_database(db_path, key) as (plain, info):
+        conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
+        try:
+            report = database.ownership_report(conn)
+        finally:
+            conn.close()
+    return report, info
+
+
+def export_all(db_path, key, out_dir):
+    os.makedirs(out_dir, exist_ok=True)
+    with database.snapshot_database(db_path, key) as (plain, _info):
+        return export.export_sessions(plain, out_dir)
+
+
+def _print_report(title, report):
+    print(title)
+    for table, rows in report.items():
+        detail = (
+            ", ".join(f"{uid}: {count}" for uid, count in rows)
+            or "无数据"
+        )
+        print(f"  {table}: {detail}")
+
+
+def _remove_sidecars(db_path):
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path + suffix
+        if not os.path.exists(sidecar):
+            continue
+        try:
+            os.remove(sidecar)
+        except OSError as exc:
+            print(f"[!] 无法删除 {sidecar}: {exc}")
+
+
+def switch_owner(db_path, key, target_uid, backup=False, wait_exit=300):
+    """等待 Trae CN 退出、可选备份、改写归属并写回。返回 0 表示成功。"""
+    same_as_default = os.path.normcase(
+        os.path.abspath(db_path)
+    ) == os.path.normcase(os.path.abspath(DEFAULT_DB))
+    if same_as_default and process.trae_pids():
+        print(
+            "[!] 请关闭 Trae CN。本工具需要写入数据库，"
+            "关闭后会自动继续。"
+        )
+        print(f"    最长等待 {wait_exit} 秒；请在独立窗口运行本工具。")
+        try:
+            process.wait_for_exit(wait_exit)
+        except TimeoutError as exc:
+            print(f"[!] {exc}")
+            return 1
+        print("[+] Trae CN 已退出")
+
+    if backup:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        prefix = os.path.join(PROJECT_ROOT, f"backup_{stamp}_")
+        saved = database.backup_database(db_path, prefix)
+        print("[+] 已备份原始文件：")
+        for path in saved:
+            print(f"    {path}")
+
+    with database.snapshot_database(db_path, key) as (plain, info):
+        print(f"[+] 数据库：{db_path}")
+        print(f"[+] 目标账号：{target_uid}")
+        summary = f"[+] 主库解密完成：{info['pages']} 页"
+        if info["wal_frames"]:
+            summary += f"，WAL 合并 {info['wal_frames']} 帧"
+        print(summary)
+        if info["wal_ignored"]:
+            print(
+                f"[!] WAL 有 {info['wal_ignored']} 帧无法校验，"
+                "已按 SQLite 规则忽略"
+            )
+
+        conn = sqlite3.connect(plain)
+        try:
+            before, after, changed = database.rewrite_ownership(
+                conn, target_uid
+            )
+        finally:
+            conn.close()
+        _print_report("[+] 改写前归属:", before)
+        _print_report("[+] 改写后归属:", after)
+        for table, count in changed.items():
+            print(f"    {table}: 更新 {count} 行")
+
+        encrypted = db_path + ".share_new"
+        try:
+            database.encrypt_database(
+                plain, encrypted, key, info["salt"]
+            )
+            print("[+] 重新加密完成，开始校验...")
+            database.verify_encrypted(encrypted, key, info["salt"])
+            check_plain = os.path.join(
+                os.path.dirname(plain), "check.db"
+            )
+            database.decrypt_database(encrypted, check_plain, key)
+            uri = f"file:{check_plain}?mode=ro"
+            check_conn = sqlite3.connect(uri, uri=True)
+            try:
+                database.check_database(check_conn)
+                total = check_conn.execute(
+                    "SELECT COUNT(*) FROM project"
+                ).fetchone()[0]
+                matched = check_conn.execute(
+                    "SELECT COUNT(*) FROM project WHERE user_id = ?",
+                    (target_uid,),
+                ).fetchone()[0]
+            finally:
+                check_conn.close()
+            if total != matched:
+                raise RuntimeError(
+                    f"校验失败: 仅 {matched}/{total} "
+                    "个项目归属目标账号"
+                )
+            print(
+                f"[+] 校验通过: {matched}/{total} "
+                "个项目归属目标账号"
+            )
+            os.replace(encrypted, db_path)
+        finally:
+            if os.path.exists(encrypted):
+                os.remove(encrypted)
+        _remove_sidecars(db_path)
+
+    print(
+        "[+] 写入完成。重新启动 Trae CN 后，"
+        "目标账号可以看到全部本地聊天记录。"
+    )
+    print(
+        "[*] 切换回另一账号时，登录该账号后退出应用"
+        "并再次运行本工具。"
+    )
+    return 0

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trae-cn-chat-share"
+version = "1.0.0"
+description = "Unofficial Windows tool to share and export Trae CN chat history across accounts."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ryan Liu" }]
+keywords = [
+    "trae",
+    "trae-cn",
+    "chat-history",
+    "multi-account",
+    "sqlcipher",
+    "windows",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Natural Language :: Chinese (Simplified)",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Utilities",
+]
+dependencies = ["pycryptodome>=3.23"]
+
+[project.urls]
+Homepage = "https://github.com/RyanRuiLiu/trae-cn-chat-share"
+Repository = "https://github.com/RyanRuiLiu/trae-cn-chat-share"
+Issues = "https://github.com/RyanRuiLiu/trae-cn-chat-share/issues"
+
+[project.scripts]
+trae-cn-chat-share = "trae_chat_share.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

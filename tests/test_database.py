@@ -1,0 +1,56 @@
+"""账号查询与归属统计测试。"""
+import sqlite3
+import unittest
+
+from trae_chat_share import database
+
+
+class AccountRowsTest(unittest.TestCase):
+    def setUp(self):
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.executescript(
+            """
+            CREATE TABLE project (
+                project_id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL
+            );
+            CREATE TABLE chat_session (
+                session_id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                deleted_at INTEGER DEFAULT 0
+            );
+            """
+        )
+
+    def tearDown(self):
+        self.conn.close()
+
+    def test_counts_and_current_account(self):
+        self.conn.execute(
+            "INSERT INTO project VALUES ('p1', 'user-a')"
+        )
+        self.conn.execute(
+            "INSERT INTO project VALUES ('p2', 'user-a')"
+        )
+        self.conn.executemany(
+            "INSERT INTO chat_session VALUES (?, ?, 0)",
+            [("s1", "p1"), ("s2", "p1"), ("s3", "p2")],
+        )
+        rows = database.account_rows(self.conn, "user-b")
+        self.assertEqual(rows[0], ("user-b", 0))
+        self.assertIn(("user-a", 3), rows)
+
+    def test_deleted_sessions_are_excluded(self):
+        self.conn.execute(
+            "INSERT INTO project VALUES ('p1', 'user-a')"
+        )
+        self.conn.executemany(
+            "INSERT INTO chat_session VALUES (?, ?, ?)",
+            [("s1", "p1", 0), ("s2", "p1", 1)],
+        )
+        rows = database.account_rows(self.conn)
+        self.assertEqual(rows, [("user-a", 1)])
+
+
+if __name__ == "__main__":
+    unittest.main()

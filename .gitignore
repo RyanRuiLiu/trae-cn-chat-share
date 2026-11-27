@@ -1,0 +1,31 @@
+# 字节码与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+
+# 构建与分发
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# 虚拟环境
+.venv/
+venv/
+env/
+
+# 测试与覆盖率
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+
+# 编辑器
+.idea/
+.vscode/
+
+# 项目运行时数据（禁止提交）
+db_key.json
+exports/
+backup_*
+*.share_new
