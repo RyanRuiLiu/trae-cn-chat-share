@@ -27,6 +27,8 @@ Trae CN 的本地会话按 `project.user_id` 归属账号，本地服务固定�
 - Python 3.11 或更高版本
 - 已安装 Trae CN，并至少登录过一次账号
 
+已验证环境：Windows 11、Python 3.13.17、pycryptodome 3.23.0。
+
 ## 安装
 
 在项目根目录执行：
@@ -127,6 +129,7 @@ python -m trae_chat_share --export
 
 ```
 trae-cn-chat-share/
+├── .gitattributes
 ├── .gitignore
 ├── LICENSE
 ├── README.md
