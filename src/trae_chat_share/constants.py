@@ -11,8 +11,9 @@ DEFAULT_DB = os.path.join(
     "database.db",
 )
 DEFAULT_KEY_FILE = os.path.join(PROJECT_ROOT, "db_key.json")
-TOKEN_FILE = os.path.join(
-    os.path.expanduser("~"), ".trae-cn", "trae-jwt-token"
+LOG_DIR = os.path.join(
+    os.environ.get("APPDATA", ""), "Trae CN", "logs"
 )
 EXPORT_DIR = os.path.join(PROJECT_ROOT, "exports")
 UPDATE_TABLES = ("project", "local_artifact", "scheduled_tasks")
+LARGE_CONTEXT_TOKENS = 50000

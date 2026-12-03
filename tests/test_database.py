@@ -25,7 +25,7 @@ class AccountRowsTest(unittest.TestCase):
     def tearDown(self):
         self.conn.close()
 
-    def test_counts_and_current_account(self):
+    def test_counts(self):
         self.conn.execute(
             "INSERT INTO project VALUES ('p1', 'user-a')"
         )
@@ -36,9 +36,8 @@ class AccountRowsTest(unittest.TestCase):
             "INSERT INTO chat_session VALUES (?, ?, 0)",
             [("s1", "p1"), ("s2", "p1"), ("s3", "p2")],
         )
-        rows = database.account_rows(self.conn, "user-b")
-        self.assertEqual(rows[0], ("user-b", 0))
-        self.assertIn(("user-a", 3), rows)
+        rows = database.account_rows(self.conn)
+        self.assertEqual(rows, [("user-a", 3)])
 
     def test_deleted_sessions_are_excluded(self):
         self.conn.execute(
@@ -50,7 +49,6 @@ class AccountRowsTest(unittest.TestCase):
         )
         rows = database.account_rows(self.conn)
         self.assertEqual(rows, [("user-a", 1)])
-
 
 if __name__ == "__main__":
     unittest.main()

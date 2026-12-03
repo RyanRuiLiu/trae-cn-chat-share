@@ -3,32 +3,92 @@ import os
 import sqlite3
 from datetime import datetime
 
-from . import database, export, process
+from . import database, export, identity, process
 from .constants import DEFAULT_DB, PROJECT_ROOT
 
 
-def account_overview(db_path, key, current_uid=""):
-    """返回 ([(uid, 会话数)], 会话总数, 快照信息)。"""
+def account_overview(db_path, key):
+    """返回账号列表、会话总数、快照信息、当前账号与大上下文会话。"""
+    login = identity.login_info()
+    names = identity.account_names()
     with database.snapshot_database(db_path, key) as (plain, info):
         conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
         try:
-            rows = database.account_rows(conn, current_uid)
+            raw_rows = database.account_rows(conn)
+            aliases = database.uid_aliases(conn)
+            contexts = database.session_context_tokens(conn)
             total = conn.execute(
                 "SELECT COUNT(*) FROM chat_session "
                 "WHERE COALESCE(deleted_at, 0) = 0"
             ).fetchone()[0]
         finally:
             conn.close()
-    return rows, total, info
+
+    merged = {}
+    for uid, count in raw_rows:
+        canonical = identity.canonical_uid(uid, aliases)
+        merged[canonical] = merged.get(canonical, 0) + count
+    current = ""
+    if login["uid"]:
+        current = identity.canonical_uid(login["uid"], aliases)
+        if current not in merged:
+            merged[current] = 0
+
+    duplicate_names = {}
+    for uid in merged:
+        name = names.get(uid, "")
+        duplicate_names[name] = duplicate_names.get(name, 0) + 1
+    accounts = []
+    for uid, count in merged.items():
+        name = names.get(uid, "")
+        label = identity.account_label(
+            uid, name, duplicate_names.get(name, 0) > 1
+        )
+        accounts.append((uid, count, label))
+    accounts.sort(
+        key=lambda item: (item[0] != current, -item[1], item[0])
+    )
+
+    labeled_contexts = []
+    for session_id, title, uid, tokens in contexts:
+        canonical = identity.canonical_uid(uid, aliases)
+        name = names.get(canonical, "")
+        labeled_contexts.append(
+            (session_id, title, name or canonical, tokens)
+        )
+    return (
+        accounts,
+        total,
+        info,
+        current,
+        login["name"],
+        labeled_contexts,
+    )
 
 
 def session_list(db_path, key):
+    names = identity.account_names()
     with database.snapshot_database(db_path, key) as (plain, _info):
         conn = sqlite3.connect(f"file:{plain}?mode=ro", uri=True)
         try:
-            return database.session_rows(conn)
+            raw_rows = database.session_rows(conn)
+            aliases = database.uid_aliases(conn)
         finally:
             conn.close()
+    rows = []
+    for uid, session_id, title, created, updated in raw_rows:
+        canonical = identity.canonical_uid(uid, aliases)
+        rows.append(
+            (
+                canonical,
+                names.get(canonical, ""),
+                session_id,
+                title,
+                created,
+                updated,
+            )
+        )
+    return rows
 
 
 def ownership(db_path, key):
@@ -68,22 +128,37 @@ def _remove_sidecars(db_path):
             print(f"[!] 无法删除 {sidecar}: {exc}")
 
 
-def switch_owner(db_path, key, target_uid, backup=False, wait_exit=300):
-    """等待 Trae CN 退出、可选备份、改写归属并写回。返回 0 表示成功。"""
+def switch_owner(
+    db_path,
+    key,
+    target_uid,
+    backup=False,
+    wait_exit=300,
+    auto_close=False,
+):
+    """关闭应用、可选备份、改写归属并写回。返回 0 表示成功。"""
     same_as_default = os.path.normcase(
         os.path.abspath(db_path)
     ) == os.path.normcase(os.path.abspath(DEFAULT_DB))
     if same_as_default and process.trae_pids():
-        print(
-            "[!] 请关闭 Trae CN。本工具需要写入数据库，"
-            "关闭后会自动继续。"
-        )
-        print(f"    最长等待 {wait_exit} 秒；请在独立窗口运行本工具。")
-        try:
-            process.wait_for_exit(wait_exit)
-        except TimeoutError as exc:
-            print(f"[!] {exc}")
-            return 1
+        closed = False
+        if auto_close:
+            print("[*] 正在自动关闭 Trae CN...")
+            closed = process.close_trae(60)
+        if not closed:
+            print(
+                "[!] 请手动关闭 Trae CN，"
+                "工具会在退出后继续。"
+            )
+            print(
+                f"    最长等待 {wait_exit} 秒；"
+                "请在独立窗口运行本工具。"
+            )
+            try:
+                process.wait_for_exit(wait_exit)
+            except TimeoutError as exc:
+                print(f"[!] {exc}")
+                return 1
         print("[+] Trae CN 已退出")
 
     if backup:

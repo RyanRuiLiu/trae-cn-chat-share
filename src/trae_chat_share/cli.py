@@ -2,7 +2,7 @@
 import argparse
 import os
 
-from . import interactive, keys, menu, operations, process, ui
+from . import identity, keys, menu, operations, process, ui
 from .constants import DEFAULT_DB, DEFAULT_KEY_FILE, EXPORT_DIR
 
 
@@ -20,6 +20,7 @@ def _resolve_key(db_path, key_file):
 
 
 def _locate(db_path, key_file, key):
+    login = identity.login_info()
     print(f"数据库路径：{db_path}")
     size = os.path.getsize(db_path) / 1024 / 1024
     print(f"数据库大小：{size:.1f} MB")
@@ -31,6 +32,11 @@ def _locate(db_path, key_file, key):
             print(f"{label}：不存在")
     state = "可用" if key else "不可用"
     print(f"密钥文件：{key_file}（{state}）")
+    if login["uid"]:
+        name = login["name"] or login["uid"]
+        print(f"当前登录：{name}（{login['uid']}）")
+    else:
+        print("当前登录：未知")
     pids = process.trae_pids()
     if pids:
         pid_text = ", ".join(str(pid) for pid in pids)
@@ -41,17 +47,13 @@ def _locate(db_path, key_file, key):
     if not key:
         print("账号概览：密钥不可用，已跳过")
         return 0
-    try:
-        current = interactive.token_uid()
-    except Exception:
-        current = ""
-    rows, total, info = operations.account_overview(
-        db_path, key, current
+    accounts, total, info, current, _name, _contexts = (
+        operations.account_overview(db_path, key)
     )
     ui.print_section("账号概览")
     table_rows = [
-        (uid, count, "当前登录" if uid == current else "")
-        for uid, count in rows
+        (label, count, "当前登录" if uid == current else "")
+        for uid, count, label in accounts
     ]
     ui.print_table(
         ["账号", "会话数", "说明"], table_rows, [24, 8, 12]
@@ -66,10 +68,13 @@ def _locate(db_path, key_file, key):
 
 def _list_sessions(db_path, key):
     rows = operations.session_list(db_path, key)
-    print("账号\t会话ID\t更新时间\t标题")
-    for uid, session_id, title, _created, updated in rows:
+    print("账号名\t账号UID\t会话ID\t更新时间\t标题")
+    for uid, name, session_id, title, _created, updated in rows:
         updated_text = ui.format_time(updated)
-        print(f"{uid}\t{session_id}\t{updated_text}\t{title or ''}")
+        print(
+            f"{name or uid}\t{uid}\t{session_id}\t"
+            f"{updated_text}\t{title or ''}"
+        )
     return 0
 
 
@@ -189,14 +194,11 @@ def main(argv=None):
             wait_exit=args.wait_exit,
         )
 
-    try:
-        current_uid = interactive.token_uid()
-    except Exception:
-        current_uid = ""
-    target_uid = (args.uid or "").strip() or current_uid
+    login = identity.login_info()
+    target_uid = (args.uid or "").strip() or login["uid"]
     if not target_uid:
         print(
-            "[!] 无法从登录令牌读取账号 uid，请使用 --uid 指定"
+            "[!] 无法识别当前登录账号，请使用 --uid 指定"
         )
         return 1
     return operations.switch_owner(

@@ -2,26 +2,40 @@
 import os
 import sys
 
-from . import interactive, operations, process, ui
-from .constants import EXPORT_DIR
+from . import identity, interactive, operations, process, ui
+from .constants import EXPORT_DIR, LARGE_CONTEXT_TOKENS
 
 
-def _account_table(rows, current_uid):
+def _account_table(accounts, current_uid):
     return [
-        (uid, count, "当前登录" if uid == current_uid else "")
-        for uid, count in rows
+        (
+            str(index),
+            label,
+            str(count),
+            "当前登录" if uid == current_uid else "",
+        )
+        for index, (uid, count, label) in enumerate(accounts, 1)
     ]
 
 
 def _session_table(rows):
     return [
-        (str(index), uid, ui.format_time(updated), title or "")
-        for index, (uid, _sid, title, _created, updated)
+        (
+            str(index),
+            name or uid,
+            ui.format_time(updated),
+            title or "",
+        )
+        for index, (uid, name, _sid, title, _created, updated)
         in enumerate(rows, 1)
     ]
 
 
-def _print_dashboard(db_path, key_file, current_uid):
+def _login_label(login):
+    return login["name"] or login["uid"] or "未知"
+
+
+def _print_dashboard(db_path, key_file, login):
     pids = process.trae_pids()
     size = os.path.getsize(db_path) / 1024 / 1024
     state = "运行中" if pids else "未运行"
@@ -30,26 +44,26 @@ def _print_dashboard(db_path, key_file, current_uid):
     )
     print(f"数据库：{db_path}")
     print(f"大小：{size:.1f} MB    Trae CN：{state}")
-    print(f"当前登录账号：{current_uid or '未知'}")
+    print(f"当前登录账号：{_login_label(login)}")
     print(f"密钥文件：{key_file}")
     print("-" * 56)
     print(" 1  查看账号与会话概览")
     print(" 2  列出全部会话")
     print(" 3  导出全部会话（Markdown）")
-    print(" 4  切换共享账号（需关闭 Trae CN）")
+    print(" 4  迁移到当前账号并重启 Trae CN")
     print(" 0  退出")
     print("-" * 56)
 
 
-def _show_overview(db_path, key, current_uid):
+def _show_overview(db_path, key):
     print("[*] 正在读取数据库...")
-    rows, total, info = operations.account_overview(
-        db_path, key, current_uid
+    accounts, total, info, current, _name, _contexts = (
+        operations.account_overview(db_path, key)
     )
     ui.print_section("账号概览")
     ui.print_table(
         ["账号", "会话数", "说明"],
-        _account_table(rows, current_uid),
+        _account_table(accounts, current),
         [24, 8, 12],
     )
     print(f"会话总数：{total}")
@@ -90,33 +104,82 @@ def _export(db_path, key):
             pass
 
 
+def _context_warning(contexts):
+    large = [
+        item
+        for item in contexts
+        if item[3] >= LARGE_CONTEXT_TOKENS
+    ]
+    if not large:
+        return
+    print()
+    print(
+        "[!] 以下会话上下文较大，切换后首次继续对话"
+        "会重新处理完整上下文："
+    )
+    for _sid, title, _label, tokens in large[:5]:
+        print(f"      {tokens / 10000:.1f} 万 tokens  {title}")
+    print(
+        "    这会产生明显高于原账号的 token 消耗；"
+        "新建会话不受影响。"
+    )
+    print("    如需保留原文，可先使用选项 3 导出会话。")
+
+
 def _switch(
     db_path,
     key,
-    current_uid,
     preset_uid,
     backup,
     wait_exit,
 ):
     print("[*] 正在读取数据库...")
-    rows, total, _info = operations.account_overview(
-        db_path, key, current_uid
+    accounts, total, _info, current, current_name, contexts = (
+        operations.account_overview(db_path, key)
     )
-    if len(rows) == 1 and rows[0][0] == current_uid:
+    target_uid = current
+    target_label = ""
+    if target_uid:
+        target_label = next(
+            (
+                label
+                for uid, _count, label in accounts
+                if uid == target_uid
+            ),
+            current_name or target_uid,
+        )
+    if preset_uid:
+        target_uid = preset_uid
+        target_label = next(
+            (
+                label
+                for uid, _count, label in accounts
+                if uid == preset_uid
+            ),
+            preset_uid,
+        )
+    if not target_uid:
+        target_uid = interactive.choose_account(accounts, current)
+        if not target_uid:
+            print("[!] 未选择目标账号")
+            ui.pause()
+            return 0
+        target_label = next(
+            (
+                label
+                for uid, _count, label in accounts
+                if uid == target_uid
+            ),
+            target_uid,
+        )
+    if len(accounts) == 1 and accounts[0][0] == target_uid:
         print(
-            f"当前全部会话已归属账号 {current_uid}，无需切换。"
+            f"当前全部会话已归属账号 {target_label}，无需迁移。"
         )
         ui.pause()
         return 0
-    target_uid = (
-        preset_uid
-        or interactive.choose_account(rows, current_uid)
-    )
-    if not target_uid:
-        print("[!] 未选择目标账号")
-        ui.pause()
-        return 0
-    if not interactive.confirm_execution(target_uid, total):
+    _context_warning(contexts)
+    if not interactive.confirm_migration(target_label, total):
         print("已取消。")
         ui.pause()
         return 0
@@ -126,16 +189,19 @@ def _switch(
         target_uid,
         backup=backup,
         wait_exit=wait_exit,
+        auto_close=True,
     )
-    if code == 0:
-        print()
-        print(
-            "请重新打开 Trae CN，"
-            "登录目标账号后即可看到全部聊天记录。"
-        )
-        ui.pause("按回车键退出...")
-    else:
+    if code != 0:
         ui.pause()
+        return code
+    if target_uid == current:
+        print("[+] 正在重新启动 Trae CN...")
+        if process.launch_trae():
+            print("[+] 已启动 Trae CN。")
+        else:
+            print("[!] 未找到 Trae CN 可执行文件，请手动启动。")
+    else:
+        print("请重新登录目标账号后手动启动 Trae CN。")
     return code
 
 
@@ -147,14 +213,10 @@ def run(
     backup=False,
     wait_exit=300,
 ):
-    current_uid = ""
-    try:
-        current_uid = interactive.token_uid()
-    except Exception:
-        current_uid = ""
+    login = identity.login_info()
 
     while True:
-        _print_dashboard(db_path, key_file, current_uid)
+        _print_dashboard(db_path, key_file, login)
         try:
             choice = input("请选择操作（0-4）: ").strip()
         except EOFError:
@@ -164,7 +226,7 @@ def run(
         if choice in ("0", "q", "Q"):
             return 0
         if choice == "1":
-            _show_overview(db_path, key, current_uid)
+            _show_overview(db_path, key)
             ui.pause()
         elif choice == "2":
             _show_sessions(db_path, key)
@@ -176,7 +238,6 @@ def run(
             return _switch(
                 db_path,
                 key,
-                current_uid,
                 preset_uid,
                 backup,
                 wait_exit,

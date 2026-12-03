@@ -148,8 +148,9 @@ def rewrite_ownership(conn, target_uid):
     return before, after, changed
 
 
-def account_rows(conn, current_uid=""):
-    rows = conn.execute(
+def account_rows(conn):
+    """返回原始账号会话数，按会话数降序排列。"""
+    return conn.execute(
         "SELECT p.user_id, COUNT(DISTINCT s.session_id) "
         "FROM project p "
         "LEFT JOIN chat_session s "
@@ -158,9 +159,45 @@ def account_rows(conn, current_uid=""):
         "GROUP BY p.user_id "
         "ORDER BY COUNT(DISTINCT s.session_id) DESC, p.user_id"
     ).fetchall()
-    if current_uid and all(uid != current_uid for uid, _count in rows):
-        rows.insert(0, (current_uid, 0))
-    return rows
+
+
+def uid_aliases(conn):
+    """返回新 UID 到旧 UID 的映射。"""
+    try:
+        rows = conn.execute(
+            "SELECT old_user_id, new_user_id FROM uid_fusion_mapping"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return {}
+    aliases = {}
+    for old_uid, new_uid in rows:
+        if old_uid and new_uid and old_uid != new_uid:
+            aliases[str(new_uid)] = str(old_uid)
+    return aliases
+
+
+def session_context_tokens(conn):
+    """返回 (会话 ID, 标题, 账号, 最大上下文 tokens) 列表。"""
+    try:
+        rows = conn.execute(
+            "SELECT s.session_id, s.session_title, p.user_id, "
+            "MAX(CAST(h.token_usage AS INTEGER)) "
+            "FROM server_history_info h "
+            "JOIN chat_session s "
+            "ON s.session_id = h.conversation_id "
+            "JOIN project p ON p.project_id = s.project_id "
+            "WHERE h.source = 'llm_default' "
+            "AND h.token_usage IS NOT NULL "
+            "AND COALESCE(s.deleted_at, 0) = 0 "
+            "GROUP BY s.session_id "
+            "ORDER BY 4 DESC"
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [
+        (str(session_id), title or "", str(uid or ""), int(tokens or 0))
+        for session_id, title, uid, tokens in rows
+    ]
 
 
 def session_rows(conn, uid=None):

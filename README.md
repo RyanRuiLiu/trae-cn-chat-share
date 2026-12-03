@@ -15,7 +15,10 @@ Trae CN 的本地会话按 `project.user_id` 归属账号，本地服务固定�
 ## 功能
 
 - 跨账号共享：一次改写后，目标账号可以看到全部本地会话。
+- 账号名显示：从本地登录日志读取账号名，未知账号回退显示 UID。
 - 交互式菜单：查看概览、列出会话、导出记录、切换归属账号。
+- 自动关闭与重启：确认迁移后自动关闭 Trae CN，完成后自动重新启动。
+- 大上下文提示：切换前列出上下文较大的会话，提示首次继续对话的 token 开销。
 - 只读查询：`--locate`、`--list` 快速定位数据库与浏览会话。
 - Markdown 导出：为每个会话生成可读文件与索引，便于 AI 回顾。
 - 可选备份：需要时通过 `--backup` 保留原始数据库。
@@ -41,11 +44,15 @@ python -m pip install -e .
 
 ## 快速开始
 
-1. 双击 `run.bat`，进入交互式主菜单。
-2. 使用只读选项查看概览、会话或导出记录。
-3. 需要切换归属账号时，选择选项 4，按提示确认。
-4. 窗口提示关闭 Trae CN 时，关闭 Trae CN，工具会自动继续。
-5. 显示写入完成后，重新打开 Trae CN。
+1. 登录目标账号，保持 Trae CN 打开。
+2. 双击 `run.bat`，进入交互式主菜单。
+3. 选择选项 4「迁移到当前账号并重启 Trae CN」，输入 `Y` 确认。
+4. 工具自动关闭 Trae CN，完成归属改写后自动重新启动。
+5. 重新启动后，当前账号即可看到全部本地聊天记录。
+
+请在独立窗口双击 `run.bat`。不要使用 Trae CN 内置终端运行，否则应用关闭时终端也会退出。
+
+选项 1、2、3 为只读操作，可随时使用。若 Trae CN 已经关闭，工具会直接完成改写并启动它。
 
 菜单示例：
 
@@ -55,19 +62,19 @@ Trae CN 聊天记录共享工具（trae-cn-chat-share）
 ========================================================
 数据库：C:\Users\<用户名>\AppData\Roaming\Trae CN\ModularData\ai-agent\database.db
 大小：120.0 MB    Trae CN：运行中
-当前登录账号：<UID>
+当前登录账号：<账号名>
 密钥文件：<项目目录>\db_key.json
 --------------------------------------------------------
  1  查看账号与会话概览
  2  列出全部会话
  3  导出全部会话（Markdown）
- 4  切换共享账号（需关闭 Trae CN）
+ 4  迁移到当前账号并重启 Trae CN
  0  退出
 --------------------------------------------------------
 请选择操作（0-4）:
 ```
 
-切换账号时重复以下步骤：登录目标账号 → 关闭 Trae CN → 双击 `run.bat` → 选择选项 4。
+切换账号时重复以下步骤：关闭 Trae CN → 重新打开并登录目标账号 → 双击 `run.bat` → 选择选项 4。
 
 ## 命令行用法
 
@@ -78,8 +85,7 @@ python -m trae_chat_share                  非交互执行，目标为当前登�
 python -m trae_chat_share --interactive    打开交互式主菜单
 python -m trae_chat_share --dry-run        仅输出当前归属分布
 python -m trae_chat_share --locate         输出数据库位置与账号概览
-python -m trae_chat_share --list           列出全部会话（制表符分隔）
-python -m trae_chat_share --export [DIR]   导出会话为 Markdown
+python -m trae_chat_share --list           列出全部会话（制表符分隔）python -m trae_chat_share --export [DIR]   导出会话为 Markdown
 python -m trae_chat_share --backup         改写前备份数据库文件
 python -m trae_chat_share --uid <UID>      指定目标账号
 python -m trae_chat_share --db <PATH>      指定其他数据库（用于测试）
@@ -144,6 +150,7 @@ trae-cn-chat-share/
 │       ├── crypto.py
 │       ├── database.py
 │       ├── export.py
+│       ├── identity.py
 │       ├── interactive.py
 │       ├── keys.py
 │       ├── menu.py
@@ -155,6 +162,7 @@ trae-cn-chat-share/
     ├── __init__.py
     ├── test_crypto.py
     ├── test_database.py
+    ├── test_identity.py
     ├── test_ui.py
     └── test_wal.py
 ```
@@ -177,9 +185,20 @@ python -m unittest discover -v
 
 ## 常见问题
 
-**为什么必须先关闭 Trae CN？**
+**迁移时为什么需要关闭 Trae CN？**
 
-数据库被运行中的 Trae CN 独占锁定，且应用会持续写入，必须在退出后改写才能保证一致性。
+数据库被运行中的 Trae CN 独占锁定，且应用会持续写入，必须在退出后改写才能保证一致性。交互式菜单会自动请求 Trae CN 关闭，等待其正常退出后继续；若自动关闭未完成，会提示手动关闭。
+
+**当前登录账号如何识别？**
+
+读取最新一次启动日志中的 `updateUserInfo.userId`，即本地数据库实际使用的旧 UID；账号名来自同一日志的 `getUserInfo.ScreenName`。登录令牌中的 UID 是融合后的新 UID，不作为本地归属判断。新旧 UID 会按 `uid_fusion_mapping` 合并显示。
+
+**账号名从哪里来？**
+
+从本地日志的 `getUserInfo` 响应读取 `ScreenName`，并按 UID 融合关系映射到新旧 UID。日志中没有记录的账号显示 UID。
+**切换账号后第一次聊天为什么消耗很多 token？**
+
+Trae 的会话历史与提示缓存按账号隔离。迁移归属后，新账号首次继续一个旧会话时，客户端会提交该会话的完整本地历史；本地记录显示该次请求的上下文 token 数等于整段历史的规模，因此消耗明显高于原账号。之后的消息恢复正常，新建会话不受影响。工具会在迁移前列出上下文较大的会话并提示；若不希望承担该开销，可在迁移后新建会话。
 
 **密钥从哪里来？**
 
