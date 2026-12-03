@@ -209,24 +209,21 @@ def switch_owner(
             check_conn = sqlite3.connect(uri, uri=True)
             try:
                 database.check_database(check_conn)
-                total = check_conn.execute(
-                    "SELECT COUNT(*) FROM project"
-                ).fetchone()[0]
-                matched = check_conn.execute(
-                    "SELECT COUNT(*) FROM project WHERE user_id = ?",
-                    (target_uid,),
-                ).fetchone()[0]
+                checks, orphans = database.verify_ownership(
+                    check_conn, target_uid
+                )
             finally:
                 check_conn.close()
-            if total != matched:
-                raise RuntimeError(
-                    f"校验失败: 仅 {matched}/{total} "
-                    "个项目归属目标账号"
+            parts = [
+                f"{name} {owned}/{total}"
+                for name, (owned, total) in checks.items()
+            ]
+            print("[+] 归属校验通过：" + "，".join(parts))
+            if orphans:
+                print(
+                    f"[!] 存在 {orphans} 个孤立会话（无项目），"
+                    "未纳入可见列表"
                 )
-            print(
-                f"[+] 校验通过: {matched}/{total} "
-                "个项目归属目标账号"
-            )
             os.replace(encrypted, db_path)
         finally:
             if os.path.exists(encrypted):

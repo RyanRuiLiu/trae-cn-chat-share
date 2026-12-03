@@ -200,6 +200,67 @@ def session_context_tokens(conn):
     ]
 
 
+def verify_ownership(conn, target_uid):
+    """校验全部可见会话、产物与任务是否归属目标账号。"""
+    projects_total = conn.execute(
+        "SELECT COUNT(*) FROM project"
+    ).fetchone()[0]
+    projects_owned = conn.execute(
+        "SELECT COUNT(*) FROM project WHERE user_id = ?",
+        (target_uid,),
+    ).fetchone()[0]
+
+    session_filter = (
+        "FROM chat_session s JOIN project p "
+        "ON p.project_id = s.project_id "
+        "WHERE COALESCE(s.deleted_at, 0) = 0 "
+        "AND p.deleted_at IS NULL"
+    )
+    sessions_total = conn.execute(
+        f"SELECT COUNT(*) {session_filter}"
+    ).fetchone()[0]
+    sessions_owned = conn.execute(
+        f"SELECT COUNT(*) {session_filter} AND p.user_id = ?",
+        (target_uid,),
+    ).fetchone()[0]
+
+    artifacts_total = conn.execute(
+        "SELECT COUNT(*) FROM local_artifact"
+    ).fetchone()[0]
+    artifacts_owned = conn.execute(
+        "SELECT COUNT(*) FROM local_artifact WHERE user_id = ?",
+        (target_uid,),
+    ).fetchone()[0]
+
+    tasks_total = conn.execute(
+        "SELECT COUNT(*) FROM scheduled_tasks"
+    ).fetchone()[0]
+    tasks_owned = conn.execute(
+        "SELECT COUNT(*) FROM scheduled_tasks WHERE user_id = ?",
+        (target_uid,),
+    ).fetchone()[0]
+
+    orphan_sessions = conn.execute(
+        "SELECT COUNT(*) FROM chat_session s "
+        "LEFT JOIN project p ON p.project_id = s.project_id "
+        "WHERE COALESCE(s.deleted_at, 0) = 0 "
+        "AND p.project_id IS NULL"
+    ).fetchone()[0]
+
+    checks = {
+        "project": (projects_owned, projects_total),
+        "chat_session": (sessions_owned, sessions_total),
+        "local_artifact": (artifacts_owned, artifacts_total),
+        "scheduled_tasks": (tasks_owned, tasks_total),
+    }
+    for name, (owned, total) in checks.items():
+        if owned != total:
+            raise RuntimeError(
+                f"{name} 归属校验失败: {owned}/{total}"
+            )
+    return checks, orphan_sessions
+
+
 def session_rows(conn, uid=None):
     sql = (
         "SELECT p.user_id, s.session_id, s.session_title, "

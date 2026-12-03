@@ -121,15 +121,36 @@ python -m trae_chat_share --export
 3. 在临时目录中改写归属字段，并通过 SQLite 完整性检查。
 4. 使用原盐值与密钥重新加密，逐页校验后替换原数据库，删除残留的 WAL/SHM 文件。
 
-## 改写的数据范围
+## 数据范围与校验
 
-| 表 | 说明 |
+迁移只改写决定“会话归属与可见性”的字段：
+
+| 表 | 处理 |
 | --- | --- |
-| `project` | 项目归属账号，会话通过 `project_id` 关联，是账号可见性的决定字段 |
-| `local_artifact` | 本地产物归属账号 |
-| `scheduled_tasks` | 定时任务归属账号 |
+| `project` | 改写 `user_id`，是账号可见性的决定字段 |
+| `local_artifact` | 改写 `user_id` |
+| `scheduled_tasks` | 改写 `user_id` |
+| `chat_session`、`history_v2`、`chat_turn`、`todo_list`、`session_project` 等 | 通过 `project_id` 或 `session_id` 关联，无需改写 |
+| `server_history_info` | `user_id` 按设计为 NULL，通过 `conversation_id` 关联，无需改写 |
 
-账号自身配置（`user_configuration`、`model_config_cache`）不在改写范围内。
+以下表包含 `user_id`，但属于目标账号自身状态，不纳入迁移：
+
+| 表 | 原因 |
+| --- | --- |
+| `user_configuration` | 目标账号的界面与功能配置；覆盖会造成配置错乱 |
+| `model_config_cache` | 目标账号的模型清单；实测两个主要账号的配置哈希一致 |
+| `agent`、`core_memory` | 账号级 AI 状态，当前无数据 |
+| `assistant_migration_run`、`assistant_migration_acknowledgement` | 账号级助理迁移记录，目标账号已有自己的记录 |
+| `uid_fusion_mapping` | 平台下发的 UID 融合关系，不参与本地过滤 |
+
+迁移完成后会校验：
+
+- 全部项目归属目标账号。
+- 全部可见会话的所属项目归属目标账号。
+- 全部产物与定时任务归属目标账号。
+- 无项目的孤立会话会单独提示数量。
+
+完整的归属字段与路径均由实际数据库结构审计确定，没有其他影响会话可见性的账号字段。
 
 ## 目录结构
 
@@ -196,6 +217,11 @@ python -m unittest discover -v
 **账号名从哪里来？**
 
 从本地日志的 `getUserInfo` 响应读取 `ScreenName`，并按 UID 融合关系映射到新旧 UID。日志中没有记录的账号显示 UID。
+
+**为什么账号下会有多个 Assistant 项目？**
+
+历史迁移可能为不同账号分别创建 Assistant 项目，迁移后它们归入同一账号。工具不删除这些项目，以免影响 Trae CN 的助理功能；聊天列表不受影响。
+
 **切换账号后第一次聊天为什么消耗很多 token？**
 
 Trae 的会话历史与提示缓存按账号隔离。迁移归属后，新账号首次继续一个旧会话时，客户端会提交该会话的完整本地历史；本地记录显示该次请求的上下文 token 数等于整段历史的规模，因此消耗明显高于原账号。之后的消息恢复正常，新建会话不受影响。工具会在迁移前列出上下文较大的会话并提示；若不希望承担该开销，可在迁移后新建会话。
