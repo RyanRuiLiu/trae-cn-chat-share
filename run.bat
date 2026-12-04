@@ -5,6 +5,11 @@ cd /d "%~dp0"
 set "PYTHONUTF8=1"
 set "PYTHONPATH=%CD%\src"
 
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -m trae_chat_share --interactive
+    goto :done
+)
+
 where python >nul 2>nul
 if not errorlevel 1 (
     python -m trae_chat_share --interactive
