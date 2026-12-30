@@ -22,6 +22,7 @@ Trae CN 的本地会话按 `project.user_id` 归属账号，本地服务固定�
 - 只读查询：`--locate`、`--list` 快速定位数据库与浏览会话。
 - Markdown 导出：为每个会话生成可读文件与索引，便于 AI 回顾。
 - 可选备份：需要时通过 `--backup` 保留原始数据库。
+- 新版本适配：同步改写 Trae CN 3.4.46 新增的列表同步缓存。
 - 安全校验：逐页 HMAC 校验、重新加密、SQLite 完整性检查。
 
 ## 系统要求
@@ -30,7 +31,9 @@ Trae CN 的本地会话按 `project.user_id` 归属账号，本地服务固定�
 - Python 3.11 或更高版本
 - 已安装 Trae CN，并至少登录过一次账号
 
-已验证环境：Windows 11、Python 3.13.17、pycryptodome 3.23.0。
+已验证环境：Windows 11、Python 3.15.3、pycryptodome 4.7.0、Trae CN 3.4.46（构建 2.3.127174）。
+
+Trae CN 3.4.46 新增了列表同步缓存表，工具已适配；旧版本不存在这些表时会自动跳过。
 
 ## 安装
 
@@ -116,9 +119,9 @@ python -m trae_chat_share --export
 
 ## 工作原理
 
-1. 从 `db_key.json` 读取密钥；密钥不可用时，从加载 `ai-agent` 或 `harness` 模块的 Trae CN 进程内存中扫描并校验。
+1. 从 `db_key.json` 读取密钥；密钥不可用时，从加载 `harness` 模块的 Trae CN 进程内存中扫描并校验（旧版本使用 `ai_agent`，工具同时兼容）。
 2. 逐页校验 HMAC 后解密数据库，并合并 `database.db-wal` 中已提交的帧。
-3. 在临时目录中改写归属字段，并通过 SQLite 完整性检查。
+3. 在临时目录中改写归属字段与列表同步缓存，并通过 SQLite 完整性检查。
 4. 使用原盐值与密钥重新加密，逐页校验后替换原数据库，删除残留的 WAL/SHM 文件。
 
 ## 数据范围与校验
@@ -130,8 +133,10 @@ python -m trae_chat_share --export
 | `project` | 改写 `user_id`，是账号可见性的决定字段 |
 | `local_artifact` | 改写 `user_id` |
 | `scheduled_tasks` | 改写 `user_id` |
+| `list_projection_payload` | 改写 `user_id`，并同步替换投影 JSON 内的 `user_id`（3.4.46 新增） |
+| `list_change_log` | 改写 `user_id`（3.4.46 新增） |
 | `chat_session`、`history_v2`、`chat_turn`、`todo_list`、`session_project` 等 | 通过 `project_id` 或 `session_id` 关联，无需改写 |
-| `server_history_info` | `user_id` 按设计为 NULL，通过 `conversation_id` 关联，无需改写 |
+| `server_history_info` | `user_id` 仅作元数据，查询按 `conversation_id` 关联，无需改写 |
 
 以下表包含 `user_id`，但属于目标账号自身状态，不纳入迁移：
 
@@ -148,6 +153,7 @@ python -m trae_chat_share --export
 - 全部项目归属目标账号。
 - 全部可见会话的所属项目归属目标账号。
 - 全部产物与定时任务归属目标账号。
+- 列表同步缓存无旧账号残留，投影 JSON 内的 `user_id` 已同步替换。
 - 无项目的孤立会话会单独提示数量。
 
 完整的归属字段与路径均由实际数据库结构审计确定，没有其他影响会话可见性的账号字段。

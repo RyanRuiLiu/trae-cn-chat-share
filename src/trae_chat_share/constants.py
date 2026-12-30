@@ -16,4 +16,5 @@ LOG_DIR = os.path.join(
 )
 EXPORT_DIR = os.path.join(PROJECT_ROOT, "exports")
 UPDATE_TABLES = ("project", "local_artifact", "scheduled_tasks")
+LIST_SYNC_TABLES = ("list_projection_payload", "list_change_log")
 LARGE_CONTEXT_TOKENS = 50000

@@ -1,12 +1,13 @@
 """整库解密、加密、归属改写与只读快照。"""
 import contextlib
+import json
 import os
 import shutil
 import sqlite3
 import tempfile
 
 from . import wal
-from .constants import UPDATE_TABLES
+from .constants import LIST_SYNC_TABLES, UPDATE_TABLES
 from .crypto import (
     HMAC_SZ,
     PAGE_SZ,
@@ -88,9 +89,19 @@ def check_database(conn):
         raise RuntimeError(f"页大小不匹配: {page_size}")
 
 
+def table_exists(conn, name):
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,),
+    ).fetchone()
+    return row is not None
+
+
 def ownership_report(conn):
     report = {}
-    for table in UPDATE_TABLES:
+    for table in UPDATE_TABLES + LIST_SYNC_TABLES:
+        if not table_exists(conn, table):
+            continue
         rows = conn.execute(
             f'SELECT user_id, COUNT(*) FROM "{table}" '
             "GROUP BY user_id ORDER BY COUNT(*) DESC"
@@ -129,10 +140,94 @@ def check_conflicts(conn):
         )
 
 
+def _replace_uid_values(node, uids, target_uid):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "user_id" and isinstance(value, str):
+                if value in uids:
+                    node[key] = target_uid
+            else:
+                _replace_uid_values(value, uids, target_uid)
+    elif isinstance(node, list):
+        for item in node:
+            _replace_uid_values(item, uids, target_uid)
+
+
+def _collect_uid_values(node, uids, found):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "user_id" and isinstance(value, str):
+                if value in uids:
+                    found.append(value)
+            else:
+                _collect_uid_values(value, uids, found)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_uid_values(item, uids, found)
+
+
+def rewrite_projection_payload(payload, uids, target_uid):
+    """替换列表投影 JSON 中指向迁移账号的 user_id。"""
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, TypeError):
+        return payload
+    _replace_uid_values(data, uids, target_uid)
+    return json.dumps(data, ensure_ascii=False)
+
+
+def rewrite_list_sync(conn, target_uid, migrated_uids):
+    """改写 Trae CN 3.4.46 列表同步缓存中的账号归属。"""
+    changed = {}
+    uids = {str(uid) for uid in migrated_uids if uid != target_uid}
+    if not uids:
+        return changed
+    placeholders = ",".join("?" * len(uids))
+    params = tuple(uids)
+    if table_exists(conn, "list_projection_payload"):
+        rows = conn.execute(
+            "SELECT kind, entity_id, user_id, payload "
+            "FROM list_projection_payload "
+            f"WHERE user_id IN ({placeholders})",
+            params,
+        ).fetchall()
+        for kind, entity_id, uid, payload in rows:
+            new_payload = rewrite_projection_payload(
+                payload, uids, target_uid
+            )
+            conn.execute(
+                "DELETE FROM list_projection_payload "
+                "WHERE kind=? AND entity_id=? AND user_id=?",
+                (kind, entity_id, uid),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO list_projection_payload "
+                "(kind, entity_id, user_id, payload) "
+                "VALUES (?, ?, ?, ?)",
+                (kind, entity_id, target_uid, new_payload),
+            )
+        changed["list_projection_payload"] = len(rows)
+    if table_exists(conn, "list_change_log"):
+        cursor = conn.execute(
+            "UPDATE list_change_log SET user_id=? "
+            f"WHERE user_id IN ({placeholders})",
+            (target_uid, *params),
+        )
+        changed["list_change_log"] = cursor.rowcount
+    return changed
+
+
 def rewrite_ownership(conn, target_uid):
     check_database(conn)
     before = ownership_report(conn)
     check_conflicts(conn)
+    migrated = {
+        str(uid)
+        for (uid,) in conn.execute(
+            "SELECT DISTINCT user_id FROM project"
+        ).fetchall()
+        if uid is not None and str(uid) != target_uid
+    }
     changed = {}
     with conn:
         for table in UPDATE_TABLES:
@@ -142,10 +237,13 @@ def rewrite_ownership(conn, target_uid):
                 (target_uid, target_uid),
             )
             changed[table] = cursor.rowcount
+        changed.update(
+            rewrite_list_sync(conn, target_uid, migrated)
+        )
     conn.execute("PRAGMA journal_mode=DELETE")
     check_database(conn)
     after = ownership_report(conn)
-    return before, after, changed
+    return before, after, changed, migrated
 
 
 def account_rows(conn):
@@ -200,8 +298,8 @@ def session_context_tokens(conn):
     ]
 
 
-def verify_ownership(conn, target_uid):
-    """校验全部可见会话、产物与任务是否归属目标账号。"""
+def verify_ownership(conn, target_uid, migrated_uids=()):
+    """校验全部可见会话、产物、任务与同步缓存是否归属目标账号。"""
     projects_total = conn.execute(
         "SELECT COUNT(*) FROM project"
     ).fetchone()[0]
@@ -253,6 +351,69 @@ def verify_ownership(conn, target_uid):
         "local_artifact": (artifacts_owned, artifacts_total),
         "scheduled_tasks": (tasks_owned, tasks_total),
     }
+
+    uids = {
+        str(uid) for uid in migrated_uids if str(uid) != target_uid
+    }
+    if uids:
+        placeholders = ",".join("?" * len(uids))
+        params = tuple(uids)
+        if table_exists(conn, "list_projection_payload"):
+            payload_total = conn.execute(
+                "SELECT COUNT(*) FROM list_projection_payload"
+            ).fetchone()[0]
+            payload_stale = conn.execute(
+                "SELECT COUNT(*) FROM list_projection_payload "
+                f"WHERE user_id IN ({placeholders})",
+                params,
+            ).fetchone()[0]
+            checks["list_projection_payload"] = (
+                payload_total - payload_stale,
+                payload_total,
+            )
+            if payload_stale:
+                raise RuntimeError(
+                    "list_projection_payload 归属校验失败: "
+                    f"残留 {payload_stale} 行"
+                )
+            stale_json = 0
+            rows = conn.execute(
+                "SELECT payload FROM list_projection_payload "
+                "WHERE user_id = ?",
+                (target_uid,),
+            ).fetchall()
+            for (payload,) in rows:
+                try:
+                    data = json.loads(payload)
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                found = []
+                _collect_uid_values(data, uids, found)
+                if found:
+                    stale_json += 1
+            if stale_json:
+                raise RuntimeError(
+                    "list_projection_payload 内容校验失败: "
+                    f"{stale_json} 行仍引用旧账号"
+                )
+        if table_exists(conn, "list_change_log"):
+            log_total = conn.execute(
+                "SELECT COUNT(*) FROM list_change_log"
+            ).fetchone()[0]
+            log_stale = conn.execute(
+                "SELECT COUNT(*) FROM list_change_log "
+                f"WHERE user_id IN ({placeholders})",
+                params,
+            ).fetchone()[0]
+            checks["list_change_log"] = (
+                log_total - log_stale,
+                log_total,
+            )
+            if log_stale:
+                raise RuntimeError(
+                    "list_change_log 归属校验失败: "
+                    f"残留 {log_stale} 行"
+                )
     for name, (owned, total) in checks.items():
         if owned != total:
             raise RuntimeError(

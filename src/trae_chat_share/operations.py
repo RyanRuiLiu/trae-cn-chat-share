@@ -184,8 +184,8 @@ def switch_owner(
 
         conn = sqlite3.connect(plain)
         try:
-            before, after, changed = database.rewrite_ownership(
-                conn, target_uid
+            before, after, changed, migrated = (
+                database.rewrite_ownership(conn, target_uid)
             )
         finally:
             conn.close()
@@ -210,7 +210,7 @@ def switch_owner(
             try:
                 database.check_database(check_conn)
                 checks, orphans = database.verify_ownership(
-                    check_conn, target_uid
+                    check_conn, target_uid, migrated
                 )
             finally:
                 check_conn.close()
