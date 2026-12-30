@@ -10,7 +10,7 @@ Trae CN 多账号聊天记录共享与导出工具（Windows）。
 
 Trae CN 的本地会话按 `project.user_id` 归属账号，本地服务固定按当前登录账号过滤，因此切换账号后看不到另一账号的会话。本工具在 Trae CN 退出后，将本地数据库中项目、产物与定时任务的归属改写为目标账号，使任一账号登录后都能看到全部本地聊天记录。
 
-数据库为 SQLCipher 4 加密（AES-256-CBC、HMAC-SHA512、reserve=80、page_size=4096）。工具会逐页校验 HMAC，改写后重新加密并做完整性检查，校验通过才会替换原文件。
+数据库为 SQLCipher 4 加密（AES-256-CBC、HMAC-SHA512、reserve=80、page_size=4096）。工具会逐页校验 HMAC，全零的未写入页按空页跳过；改写后重新加密并做完整性检查，校验通过才会替换原文件。
 
 ## 功能
 
@@ -120,7 +120,7 @@ python -m trae_chat_share --export
 ## 工作原理
 
 1. 从 `db_key.json` 读取密钥；密钥不可用时，从加载 `harness` 模块的 Trae CN 进程内存中扫描并校验（旧版本使用 `ai_agent`，工具同时兼容）。
-2. 逐页校验 HMAC 后解密数据库，并合并 `database.db-wal` 中已提交的帧。
+2. 逐页校验 HMAC 后解密数据库（全零的未写入页按空页跳过），并合并 `database.db-wal` 中已提交的帧。
 3. 在临时目录中改写归属字段与列表同步缓存，并通过 SQLite 完整性检查。
 4. 使用原盐值与密钥重新加密，逐页校验后替换原数据库，删除残留的 WAL/SHM 文件。
 

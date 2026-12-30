@@ -16,6 +16,7 @@ IV_SZ = 16
 HMAC_SZ = 64
 RESERVE_SZ = 80
 SQLITE_HDR = b"SQLite format 3\x00"
+EMPTY_PAGE = b"\x00" * PAGE_SZ
 
 
 def read_page1(db_path):

@@ -63,6 +63,10 @@ def _locate(db_path, key_file, key):
         print(f"WAL 合并：{info['wal_frames']} 帧")
     if info["wal_ignored"]:
         print(f"忽略的 WAL 帧：{info['wal_ignored']}")
+    if info["unwritten_pages"]:
+        print(
+            f"未写入页：{len(info['unwritten_pages'])} 个（全零）"
+        )
     return 0
 
 

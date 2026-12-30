@@ -9,6 +9,7 @@ import tempfile
 from . import wal
 from .constants import LIST_SYNC_TABLES, UPDATE_TABLES
 from .crypto import (
+    EMPTY_PAGE,
     HMAC_SZ,
     PAGE_SZ,
     SALT_SZ,
@@ -22,7 +23,10 @@ from .crypto import (
 
 
 def decrypt_database(src, dst, key):
-    """逐页校验 HMAC 后解密，返回 (salt, mac_key, 页数)。"""
+    """逐页校验 HMAC 后解密，返回 (salt, mac_key, 页数, 未写入页号)。
+
+    全零页表示该页从未写入，按空页原样保留，不参与 HMAC 校验。
+    """
     size = os.path.getsize(src)
     if size % PAGE_SZ:
         raise RuntimeError(f"数据库文件长度不是页大小的整数倍: {size}")
@@ -32,16 +36,21 @@ def decrypt_database(src, dst, key):
     mac_key = derive_mac_key(key, salt)
     if page_hmac(mac_key, page1, 1) != page1[PAGE_SZ - HMAC_SZ:]:
         raise RuntimeError("数据库密钥校验失败，请重新获取密钥")
+    unwritten = []
     with open(src, "rb") as fin, open(dst, "wb") as fout:
         for pgno in range(1, total + 1):
             page = fin.read(PAGE_SZ)
+            if page == EMPTY_PAGE:
+                unwritten.append(pgno)
+                fout.write(page)
+                continue
             digest = page_hmac(mac_key, page, pgno)
             if digest != page[PAGE_SZ - HMAC_SZ:]:
                 raise RuntimeError(
                     f"第 {pgno} 页 HMAC 校验失败，数据库可能已损坏"
                 )
             fout.write(decrypt_page(key, page, pgno))
-    return salt, mac_key, total
+    return salt, mac_key, total, unwritten
 
 
 def encrypt_database(plain_src, dst, key, salt):
@@ -445,7 +454,9 @@ def snapshot_database(db_path, key, include_wal=True):
         prefix="trae_chat_share_"
     ) as tmp:
         plain = os.path.join(tmp, "snapshot.db")
-        salt, mac_key, pages = decrypt_database(db_path, plain, key)
+        salt, mac_key, pages, unwritten = decrypt_database(
+            db_path, plain, key
+        )
         wal_frames = 0
         wal_ignored = 0
         wal_path = db_path + "-wal"
@@ -465,6 +476,7 @@ def snapshot_database(db_path, key, include_wal=True):
         yield plain, {
             "salt": salt,
             "pages": pages,
+            "unwritten_pages": unwritten,
             "wal_frames": wal_frames,
             "wal_ignored": wal_ignored,
         }

@@ -181,6 +181,11 @@ def switch_owner(
                 f"[!] WAL 有 {info['wal_ignored']} 帧无法校验，"
                 "已按 SQLite 规则忽略"
             )
+        if info["unwritten_pages"]:
+            print(
+                f"[!] 数据库含 {len(info['unwritten_pages'])} 个"
+                "未写入页（全零），已按空页继续"
+            )
 
         conn = sqlite3.connect(plain)
         try:

@@ -74,6 +74,14 @@ def _show_overview(db_path, key):
             "提示：应用运行期间读取，"
             f"忽略 {info['wal_ignored']} 个 WAL 尾帧"
         )
+    if info["unwritten_pages"]:
+        page_list = ", ".join(
+            str(pgno) for pgno in info["unwritten_pages"][:5]
+        )
+        print(
+            f"提示：{len(info['unwritten_pages'])} 个未写入页"
+            f"（全零）已按空页继续：{page_list}"
+        )
 
 
 def _show_sessions(db_path, key):

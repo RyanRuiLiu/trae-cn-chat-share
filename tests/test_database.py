@@ -1,9 +1,18 @@
-"""账号查询与归属统计测试。"""
+"""账号查询、归属统计与解密测试。"""
 import json
+import os
 import sqlite3
+import tempfile
 import unittest
 
 from trae_chat_share import database
+from trae_chat_share.crypto import (
+    PAGE_SZ,
+    SALT_SZ,
+    SQLITE_HDR,
+    derive_mac_key,
+    encrypt_page,
+)
 
 
 class AccountRowsTest(unittest.TestCase):
@@ -251,6 +260,55 @@ class ListSyncTest(unittest.TestCase):
             database.verify_ownership(
                 self.conn, "user-z", {"user-a"}
             )
+
+
+class DecryptDatabaseTest(unittest.TestCase):
+    def setUp(self):
+        self.key = os.urandom(32)
+        self.salt = os.urandom(SALT_SZ)
+        self.mac_key = derive_mac_key(self.key, self.salt)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.src = os.path.join(self.tmp.name, "src.db")
+        self.dst = os.path.join(self.tmp.name, "dst.db")
+        self.page1 = SQLITE_HDR + bytes(PAGE_SZ - SALT_SZ)
+        self.page2 = os.urandom(PAGE_SZ - 80) + bytes(80)
+
+    def _encrypt(self, plain, pgno):
+        return encrypt_page(
+            self.key, self.mac_key, self.salt, plain, pgno
+        )
+
+    def _write(self, pages):
+        with open(self.src, "wb") as f:
+            f.write(b"".join(pages))
+
+    def test_unwritten_page_is_kept(self):
+        empty = bytes(PAGE_SZ)
+        pages = [
+            self._encrypt(self.page1, 1),
+            self._encrypt(self.page2, 2),
+            empty,
+        ]
+        self._write(pages)
+        salt, _mac_key, total, unwritten = (
+            database.decrypt_database(self.src, self.dst, self.key)
+        )
+        self.assertEqual(salt, self.salt)
+        self.assertEqual(total, 3)
+        self.assertEqual(unwritten, [3])
+        with open(self.dst, "rb") as f:
+            data = f.read()
+        self.assertEqual(data[:PAGE_SZ], self.page1)
+        self.assertEqual(data[PAGE_SZ:PAGE_SZ * 2], self.page2)
+        self.assertEqual(data[PAGE_SZ * 2:], empty)
+
+    def test_corrupted_page_raises(self):
+        page2 = bytearray(self._encrypt(self.page2, 2))
+        page2[0] ^= 0xFF
+        self._write([self._encrypt(self.page1, 1), bytes(page2)])
+        with self.assertRaises(RuntimeError):
+            database.decrypt_database(self.src, self.dst, self.key)
 
 
 if __name__ == "__main__":
